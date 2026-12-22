@@ -1,0 +1,7 @@
+# Template APT sources.list untuk CUYA TERMINAL MOD (Custom Prefix: com.cuya.terminal)
+# STATUS: TEMPLATE BELUM DI-HOST. Ganti URL HTTPS setelah repositori APT kustom aktif.
+# DILARANG menggunakan packages.termux.dev untuk prefix /data/data/com.cuya.terminal/files/usr
+# karena biner resmi Termux meng-hardcode /data/data/com.termux/files/usr.
+# DILARANG memakai [trusted=yes] atau menonaktifkan verifikasi signature GPG.
+
+deb [signed-by=/data/data/com.cuya.terminal/files/usr/etc/apt/trusted.gpg.d/cuya-archive-keyring.gpg] https://<YOUR_CUYA_APT_HOST>/termux-main stable main

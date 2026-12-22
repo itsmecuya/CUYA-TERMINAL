@@ -1,0 +1,85 @@
+# TEMPLATE WORKFLOW CI — JANGAN DI-COMMIT KE GITHUB SEBELUM DISETUJUI PEMILIK PROYEK
+# Salin secara manual ke .github/workflows/build-custom-bootstrap.yml pada repository
+# CI/fork milik Anda. Tidak mengubah atau mem-push repository GitHub secara otomatis.
+#
+# Revisi termux-packages dipin ke SHA yang diaudit pada Master Prompt 07–08:
+#   586fee136a51a87e0fdd434924c594848635b35b
+# Output resmi scripts/build-bootstraps.sh:
+#   $TERMUX_PACKAGES_DIRECTORY/bootstrap-<arch>.zip (bukan bootstrap-out/)
+
+name: Build CUYA Custom Bootstrap (Template)
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_android10_mode:
+        description: "Pass --android10 to build-bootstraps.sh if required"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build-bootstrap:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, arm, i686, x86_64]
+    env:
+      TERMUX_PACKAGES_COMMIT: 586fee136a51a87e0fdd434924c594848635b35b
+      TERMUX_APP__PACKAGE_NAME: com.cuya.terminal
+      TERMUX__ROOTFS: /data/data/com.cuya.terminal/files
+      TERMUX__PREFIX: /data/data/com.cuya.terminal/files/usr
+      TERMUX__HOME: /data/data/com.cuya.terminal/files/home
+      TERMUX_APPS_DIR: /data/data/com.cuya.terminal/files/apps
+      TERMUX_PACKAGE_FORMAT: debian
+    steps:
+      - name: Checkout termux-packages at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: termux/termux-packages
+          ref: ${{ env.TERMUX_PACKAGES_COMMIT }}
+          path: termux-packages
+
+      - name: Build custom bootstrap for ${{ matrix.arch }} inside Termux Docker builder
+        working-directory: termux-packages
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.use_android10_mode }}" = "true" ]; then
+            EXTRA_FLAGS="--android10"
+          fi
+          # NOTE: scripts/build-bootstraps.sh writes bootstrap-<arch>.zip to repo root.
+          # Do NOT pass -i/-I prebuilt package download flags.
+          ./scripts/run-docker.sh env \
+            TERMUX_APP__PACKAGE_NAME="$TERMUX_APP__PACKAGE_NAME" \
+            TERMUX__ROOTFS="$TERMUX__ROOTFS" \
+            TERMUX__PREFIX="$TERMUX__PREFIX" \
+            TERMUX__HOME="$TERMUX__HOME" \
+            TERMUX_APPS_DIR="$TERMUX_APPS_DIR" \
+            ./scripts/build-bootstraps.sh $EXTRA_FLAGS --architectures "${{ matrix.arch }}"
+
+      - name: Verify bootstrap archive integrity, SYMLINKS.txt, and prefix isolation
+        working-directory: termux-packages
+        run: |
+          ARCHIVE="bootstrap-${{ matrix.arch }}.zip"
+          test -s "$ARCHIVE"
+          sha256sum "$ARCHIVE" > "SHA256SUMS-${{ matrix.arch }}"
+          sha256sum -c "SHA256SUMS-${{ matrix.arch }}"
+          # Reject any official com.termux prefix contamination
+          if unzip -p "$ARCHIVE" SYMLINKS.txt | grep -q "/data/data/com.termux/files/usr"; then
+            echo "FAIL: SYMLINKS.txt contains incompatible com.termux prefix" >&2
+            exit 1
+          fi
+          if unzip -p "$ARCHIVE" etc/apt/sources.list 2>/dev/null | grep -q "packages.termux.dev"; then
+            echo "FAIL: sources.list points to incompatible packages.termux.dev" >&2
+            exit 1
+          fi
+
+      - name: Upload per-ABI bootstrap artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuya-bootstrap-${{ matrix.arch }}
+          path: |
+            termux-packages/bootstrap-${{ matrix.arch }}.zip
+            termux-packages/SHA256SUMS-${{ matrix.arch }}
+          if-no-files-found: error

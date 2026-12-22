@@ -1,0 +1,43 @@
+# CUYA TERMINAL MOD — Separated Release Workflow (DISABLED / APPROVAL-GATED)
+# STATUS: TEMPLATE ONLY — Production signing and GitHub Release publishing are NOT implemented yet.
+# NEVER triggers automatically on push; requires manual workflow_dispatch + owner confirmation.
+
+name: CUYA Native Release (Approval-Gated Placeholder)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Proposed release tag (e.g. v0.1.0-alpha)"
+        required: true
+        type: string
+      confirm_owner_approval:
+        description: "Confirm physical Android 10-16 testing and owner approval are complete"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cuya-native-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  release-gate:
+    name: Release Approval Gate (Signing Not Implemented)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify explicit owner approval & block unimplemented signing
+        run: |
+          if [ "${{ inputs.confirm_owner_approval }}" != "true" ]; then
+            echo "ABORT: Owner approval not confirmed." >&2
+            exit 1
+          fi
+          echo "RELEASE BLOCKED BY DESIGN:"
+          echo "  Production keystore signing and GitHub Release publishing are intentionally"
+          echo "  NOT configured yet. Complete physical device validation on Android 10-16"
+          echo "  and configure production signing secrets before enabling this workflow."
+          exit 1

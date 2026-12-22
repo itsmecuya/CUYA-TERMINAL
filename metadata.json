@@ -1,0 +1,6 @@
+{
+  "name": "Cuya Terminal Mod",
+  "description": "AMOLED Cyber Minimalism terminal companion, project manager, multi-session supervisor, visual file explorer, and Termux upstream-compatible architecture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

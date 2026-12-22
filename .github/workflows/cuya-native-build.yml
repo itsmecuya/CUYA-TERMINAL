@@ -1,0 +1,350 @@
+# CUYA TERMINAL MOD — GitHub Actions Native Build Pipeline (Build-Only)
+# STATUS: WORKFLOW IMPLEMENTED (NOT YET EXECUTED ON GITHUB ACTIONS).
+# SECURITY:
+#   - Least-privilege token (contents: read only — NO release/write permissions).
+#   - Zero production signing secrets required or referenced.
+#   - Zero auto-release publishing.
+#   - All upstream sources strictly pinned to audited commit SHAs.
+
+name: CUYA Native Build (Debug Staging)
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_self_hosted:
+        description: "Run heavy bootstrap builds on a self-hosted Linux Docker runner"
+        required: false
+        type: boolean
+        default: false
+      run_android_10_bootstrap:
+        description: "Pass --android10 to termux-packages build-bootstraps.sh"
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - "ci/native-build"
+      - "native-build/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cuya-native-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TERMUX_APP_SHA: e61a5bec9cb0a4b69476c35d08381a3ab94c6c4d
+  TERMUX_PACKAGES_SHA: 586fee136a51a87e0fdd434924c594848635b35b
+  REQUIRED_COMPILE_SDK: android-36
+  REQUIRED_NDK_VERSION: 29.0.14206865
+  CUYA_APP_ID: com.cuya.terminal
+  CUYA_PREFIX: /data/data/com.cuya.terminal/files/usr
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # A. PREFLIGHT — Fast gate checking scripts, validator self-tests, & Docker
+  # ---------------------------------------------------------------------------
+  preflight:
+    name: A. Preflight & Validator Self-Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout CUYA workspace
+        uses: actions/checkout@v4
+
+      - name: Check runner disk space & Docker availability
+        run: |
+          df -h
+          docker --version
+          docker info >/dev/null
+          echo "TERMUX_APP_SHA=${TERMUX_APP_SHA}"
+          echo "TERMUX_PACKAGES_SHA=${TERMUX_PACKAGES_SHA}"
+
+      - name: Verify required scripts & bash syntax
+        run: |
+          for s in \
+            scripts/check_native_env.sh \
+            scripts/prepare_staging_fork.sh \
+            scripts/build_staging_native_libs.sh \
+            scripts/verify_custom_bootstrap.sh \
+            scripts/test_bootstrap_validator.sh \
+            scripts/init_custom_apt_repo.sh \
+            scripts/validate_apt_repo.sh \
+            scripts/run_cuya_native_pipeline.sh \
+            staging/docker/run-custom-bootstrap.sh \
+            staging/apt-repo-template/termux-packages-env.sh; do
+            test -f "$s" || { echo "MISSING: $s" >&2; exit 1; }
+          done
+          bash -n scripts/*.sh staging/docker/*.sh staging/apt-repo-template/*.sh
+
+      - name: Run bootstrap & APT validator self-tests
+        run: |
+          chmod +x scripts/*.sh staging/docker/*.sh
+          ./scripts/test_bootstrap_validator.sh
+
+  # ---------------------------------------------------------------------------
+  # B. BUILD CUSTOM BOOTSTRAP — Pinned termux-packages, 4 ABIs, max-parallel 2
+  # ---------------------------------------------------------------------------
+  build-bootstrap:
+    name: B. Build Bootstrap (${{ matrix.arch }})
+    needs: preflight
+    runs-on: ${{ inputs.use_self_hosted && 'self-hosted' || 'ubuntu-24.04' }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        arch: [aarch64, arm, i686, x86_64]
+    steps:
+      - name: Checkout CUYA workspace (env & helper scripts)
+        uses: actions/checkout@v4
+        with:
+          path: cuya
+
+      - name: Free unused preinstalled toolchains on GitHub-hosted runner
+        if: ${{ !inputs.use_self_hosted }}
+        run: |
+          echo "Disk before cleanup:"
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk/25.* /usr/local/lib/android/sdk/ndk/26.* /opt/ghc /usr/local/share/boost 2>/dev/null || true
+          echo "Disk after cleanup:"
+          df -h /
+
+      - name: Checkout termux-packages at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: termux/termux-packages
+          ref: ${{ env.TERMUX_PACKAGES_SHA }}
+          path: termux-packages
+
+      - name: Build custom bootstrap for ${{ matrix.arch }} via Docker
+        working-directory: termux-packages
+        run: |
+          set -Eeuo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "$ACTUAL_SHA" = "$TERMUX_PACKAGES_SHA"
+          source "$GITHUB_WORKSPACE/cuya/staging/apt-repo-template/termux-packages-env.sh"
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.run_android_10_bootstrap }}" = "true" ]; then
+            EXTRA_FLAGS="--android10"
+          fi
+          LOG_FILE="$GITHUB_WORKSPACE/bootstrap-build-${{ matrix.arch }}.log"
+          ./scripts/run-docker.sh env \
+            TERMUX_APP__PACKAGE_NAME="$TERMUX_APP__PACKAGE_NAME" \
+            TERMUX__ROOTFS="$TERMUX__ROOTFS" \
+            TERMUX__PREFIX="$TERMUX__PREFIX" \
+            TERMUX__HOME="$TERMUX__HOME" \
+            TERMUX_APPS_DIR="$TERMUX_APPS_DIR" \
+            TERMUX_PACKAGE_FORMAT="debian" \
+            ./scripts/build-bootstraps.sh $EXTRA_FLAGS --architectures "${{ matrix.arch }}" \
+            2>&1 | tee "$LOG_FILE"
+          test -s "bootstrap-${{ matrix.arch }}.zip"
+          sha256sum "bootstrap-${{ matrix.arch }}.zip" > "$GITHUB_WORKSPACE/SHA256SUMS-${{ matrix.arch }}"
+          cat "$GITHUB_WORKSPACE/SHA256SUMS-${{ matrix.arch }}"
+
+      - name: Upload per-ABI bootstrap archive & log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuya-bootstrap-${{ matrix.arch }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            termux-packages/bootstrap-${{ matrix.arch }}.zip
+            SHA256SUMS-${{ matrix.arch }}
+            bootstrap-build-${{ matrix.arch }}.log
+
+  # ---------------------------------------------------------------------------
+  # C. VALIDATE BOOTSTRAP — Fails completely if ANY ABI fails security/prefix checks
+  # ---------------------------------------------------------------------------
+  validate-bootstrap:
+    name: C. Validate All 4 Custom Bootstraps
+    needs: [preflight, build-bootstrap]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout CUYA workspace
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Ensure Android NDK 29.0.14206865 (for llvm-readelf ELF audit)
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER" || { echo "sdkmanager not found at $SDKMANAGER" >&2; exit 1; }
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;${REQUIRED_NDK_VERSION}" >/dev/null
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/${REQUIRED_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Download all 4 per-ABI bootstrap artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cuya-bootstrap-*
+          path: out-bootstraps
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS and verify all 4 ABIs exist
+        run: |
+          set -Eeuo pipefail
+          cd out-bootstraps
+          for arch in aarch64 arm i686 x86_64; do
+            test -s "bootstrap-${arch}.zip" || { echo "FAIL: Missing bootstrap-${arch}.zip" >&2; exit 1; }
+            test -s "SHA256SUMS-${arch}" || { echo "FAIL: Missing SHA256SUMS-${arch}" >&2; exit 1; }
+          done
+          cat SHA256SUMS-aarch64 SHA256SUMS-arm SHA256SUMS-i686 SHA256SUMS-x86_64 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Run CUYA security, prefix, symlink, APT, shebang & ELF validator
+        run: |
+          chmod +x scripts/verify_custom_bootstrap.sh
+          ./scripts/verify_custom_bootstrap.sh out-bootstraps | tee bootstrap-validation-report.txt
+          {
+            echo "CUYA_BOOTSTRAP_MANIFEST"
+            echo "application_id=${CUYA_APP_ID}"
+            echo "prefix=${CUYA_PREFIX}"
+            echo "termux_app_sha=${TERMUX_APP_SHA}"
+            echo "termux_packages_sha=${TERMUX_PACKAGES_SHA}"
+            echo "ndk_version=${REQUIRED_NDK_VERSION}"
+            echo "run_id=${GITHUB_RUN_ID}"
+            cat out-bootstraps/SHA256SUMS
+          } > bootstrap-manifest.txt
+
+      - name: Upload validated bootstraps & manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuya-validated-bootstraps
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            out-bootstraps/bootstrap-*.zip
+            out-bootstraps/SHA256SUMS
+            bootstrap-manifest.txt
+            bootstrap-validation-report.txt
+
+  # ---------------------------------------------------------------------------
+  # D & E. NATIVE BUILD + DEBUG APK + POST-BUILD AUDIT
+  # ---------------------------------------------------------------------------
+  native-build-and-debug-apk:
+    name: D/E. Native Build & Debug APK
+    needs: validate-bootstrap
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout CUYA workspace
+        uses: actions/checkout@v4
+        with:
+          path: cuya
+
+      - name: Checkout termux-app at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: termux/termux-app
+          ref: ${{ env.TERMUX_APP_SHA }}
+          path: termux-app-upstream
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Ensure Android SDK 36 & NDK 29.0.14206865
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;${REQUIRED_COMPILE_SDK}" "ndk;${REQUIRED_NDK_VERSION}" >/dev/null
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/${REQUIRED_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Download validated bootstrap archives
+        uses: actions/download-artifact@v4
+        with:
+          name: cuya-validated-bootstraps
+          path: validated-bootstraps
+
+      - name: Prepare isolated staging fork & integrate 4 verified bootstraps
+        run: |
+          set -Eeuo pipefail
+          chmod +x cuya/scripts/*.sh
+          ACTUAL_APP_SHA="$(git -C termux-app-upstream rev-parse HEAD)"
+          test "$ACTUAL_APP_SHA" = "$TERMUX_APP_SHA"
+          TERMUX_UPSTREAM_DIR="$GITHUB_WORKSPACE/termux-app-upstream" \
+            CUYA_STAGING_DIR="$GITHUB_WORKSPACE/cuya-staging-fork" \
+            CUYA_APPLICATION_ID="$CUYA_APP_ID" \
+            ./cuya/scripts/prepare_staging_fork.sh
+          for arch in aarch64 arm i686 x86_64; do
+            cp "validated-bootstraps/bootstrap-${arch}.zip" "cuya-staging-fork/app/src/main/cpp/bootstrap-${arch}.zip"
+          done
+
+      - name: Compile & audit all 3 native libraries (including libtermux-bootstrap.so)
+        run: |
+          set -Eeuo pipefail
+          CUYA_STAGING_DIR="$GITHUB_WORKSPACE/cuya-staging-fork" \
+            CUYA_BOOTSTRAP_DIR="$GITHUB_WORKSPACE/validated-bootstraps" \
+            CUYA_NATIVE_OUT_DIR="$GITHUB_WORKSPACE/native-build-out" \
+            ./cuya/scripts/build_staging_native_libs.sh | tee native-elf-audit.log
+
+      - name: Run upstream terminal-emulator tests & assemble debug APK (no release signing)
+        working-directory: cuya-staging-fork
+        env:
+          CUYA_SKIP_UPSTREAM_BOOTSTRAP_DOWNLOAD: "1"
+        run: |
+          set -Eeuo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon \
+            :terminal-emulator:testDebugUnitTest \
+            :terminal-view:compileDebugJavaWithJavac \
+            :termux-shared:compileDebugJavaWithJavac \
+            :app:assembleDebug \
+            2>&1 | tee "$GITHUB_WORKSPACE/gradle-debug-build.log"
+
+      - name: Post-build debug APK audit (applicationId, native libs, no keystores)
+        run: |
+          set -Eeuo pipefail
+          APK_DIR="$GITHUB_WORKSPACE/cuya-staging-fork/app/build/outputs/apk/debug"
+          APKANALYZER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/apkanalyzer"
+          REPORT="$GITHUB_WORKSPACE/apk-audit-report.txt"
+          : > "$REPORT"
+          mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -name '*.apk' | sort)
+          test "${#APKS[@]}" -gt 0 || { echo "FAIL: No debug APK produced" >&2; exit 1; }
+          for apk in "${APKS[@]}"; do
+            {
+              echo "=== APK: $(basename "$apk") ($(stat -c%s "$apk") bytes) ==="
+              echo "sha256=$(sha256sum "$apk" | awk '{print $1}')"
+              ACTUAL_ID="$("$APKANALYZER" manifest application-id "$apk")"
+              echo "applicationId=$ACTUAL_ID"
+              test "$ACTUAL_ID" = "$CUYA_APP_ID"
+              if unzip -Z1 "$apk" | grep -qE '\.(jks|keystore|p12|pem|key)$'; then
+                echo "FAIL: Key/keystore file found inside APK!" >&2
+                exit 1
+              fi
+              for lib in libtermux.so liblocal-socket.so libtermux-bootstrap.so; do
+                MATCHES="$(unzip -Z1 "$apk" | grep "lib/.*/${lib}$" | sort)"
+                test -n "$MATCHES" || { echo "FAIL: Missing $lib in APK" >&2; exit 1; }
+                echo "$MATCHES"
+              done
+              echo "RESULT: PASS (debug APK internal only — Android runtime NOT YET verified)"
+            } | tee -a "$REPORT"
+          done
+
+      - name: Upload debug APK, manifest, SHA256SUMS, logs & audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuya-staging-debug-apk-and-reports
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            cuya-staging-fork/app/build/outputs/apk/debug/*.apk
+            validated-bootstraps/bootstrap-manifest.txt
+            validated-bootstraps/SHA256SUMS
+            validated-bootstraps/bootstrap-validation-report.txt
+            native-elf-audit.log
+            gradle-debug-build.log
+            apk-audit-report.txt
